@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "id": "local.gufo-cache-policy",
+  "name": "Gufo 缓存写入策略",
+  "version": "2.1.2",
+  "description": "按对话体量决定是否允许 gufo 写盘缓存：低于阈值或增量不足时注入 cache_persist=false。",
+  "axonhubVersion": "^1.0.0",
+  "pluginApiVersion": 1,
+  "server": {
+    "middleware": [
+      {
+        "handler": "resolveSession"
+      }
+    ]
+  },
+  "hooks": {
+    "attempt": {
+      "enabled": true,
+      "apiFormats": [
+        "openai/chat_completions",
+        "openai/responses",
+        "anthropic/messages"
+      ]
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "sessionHeaders": {
+        "type": "string",
+        "title": "会话标识请求头",
+        "description": "逗号分隔，按序取第一个非空头（小写）。留空只用网关内置识别。",
+        "default": "x-session-id,session-id"
+      },
+      "channels": {
+        "type": "string",
+        "title": "生效渠道",
+        "description": "逗号分隔，可填渠道 ID、渠道名或渠道类型（如 gufo）。留空表示对所有渠道生效。",
+        "default": "gufo"
+      },
+      "minChars": {
+        "type": "number",
+        "title": "最小体量（千字符）",
+        "description": "对话总长度低于此值时不写盘。约 1.6 字符/token，所以 50 千字符 ≈ 32K token。",
+        "minimum": 0,
+        "default": 50
+      },
+      "stepChars": {
+        "type": "number",
+        "title": "写入间隔（千字符）",
+        "description": "距上次写盘增长不足此值时不重复写。首次越过最小体量时总是写一次。",
+        "minimum": 0,
+        "default": 80
+      }
+    }
+  },
+  "ui": {
+    "pages": [
+      {
+        "key": "policy",
+        "entry": "ui/policy/index.html",
+        "title": {
+          "en": "Gufo Cache Policy",
+          "zh-CN": "Gufo缓存策略"
+        }
+      }
+    ]
+  }
+}

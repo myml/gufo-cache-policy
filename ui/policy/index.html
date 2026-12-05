@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Gufo Cache Policy</title>
+    <link rel="stylesheet" href="./style.css">
+  </head>
+  <body>
+    <main>
+      <header class="masthead">
+        <div>
+          <p class="eyebrow">local.gufo-cache-policy</p>
+          <h1 id="title">Gufo缓存策略</h1>
+          <p id="summary" class="muted"></p>
+        </div>
+        <div class="actions">
+          <label class="filter">
+            <input id="onlyWrite" type="checkbox">
+            <span id="onlyWriteLabel">Only writes</span>
+          </label>
+          <button id="refresh" type="button" class="secondary">Refresh</button>
+        </div>
+      </header>
+      <p id="status" class="status" role="status"></p>
+      <p id="count" class="count"></p>
+      <div class="table-wrap">
+        <table id="records">
+          <thead>
+            <tr>
+              <th data-col="at">时间</th>
+              <th data-col="reason">决策</th>
+              <th data-col="chars" class="num">字符</th>
+              <th data-col="lastChars" class="num">上次</th>
+              <th data-col="growth" class="num">增量</th>
+              <th data-col="source">会话来源</th>
+              <th data-col="channelName">渠道</th>
+              <th data-col="model">模型</th>
+              <th data-col="sessionKey">会话键</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <p id="empty" class="empty" hidden></p>
+      </div>
+    </main>
+    <script crossorigin="anonymous" src="../../_axonhub/bridge.js"></script>
+    <script type="module" crossorigin="anonymous" src="./app.js"></script>
+  </body>
+</html>
