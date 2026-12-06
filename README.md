@@ -36,33 +36,41 @@ chars - last < stepChars    -> 注入 cache_persist=false（写盘太勤，跳�
 
 ## 体量统计什么
 
-统计的是“对话正文有多少字符”，按三种上游协议的结构分别累加，字段清单对照 axonhub 的
-transformer 结构体（`llm/transformer/openai/responses/model.go`、`openai/model.go`、
-`anthropic/model.go`）逐一核实：
+在 `onRequest` 里统计。这个钩子拿到的是已归一化的统一请求 `llm.Request`，三种上游协议
+在到达插件时已经是同一个 `messages[]` 结构，所以只需要一套解析。字段对照
+`llm/model.go` 的 `Request` / `Message` / `MessageContentPart` / `ReasoningItem`
+与 `llm/tools.go` 的 `ToolCall` / `Function`。
 
 | 计入 | 说明 |
 |---|---|
-| `messages[].content` / `input[].content` 的文本 | 正文 |
-| `instructions`、`system` | 系统提示 |
-| `reasoning_content`、`reasoning`、`reasoning_items[].content` | 思考内容（明文） |
-| `reasoning.summary[].text` | responses 的思考摘要 |
-| `tool_calls[].function.arguments`、`function_call.arguments` | 工具调用参数 |
-| `function_call_output.output` | 工具返回 |
-| `thinking.thinking` | anthropic 的思考 |
-| `tool_use.input`、`tool_result.content` | anthropic 的工具往返 |
+| `messages[].content` | 正文，字符串或内容块数组 |
+| `messages[].reasoning_content` | DeepSeek 系思考内容 |
+| `messages[].reasoning` | 部分厂商的思考内容 |
+| `messages[].reasoning_items[].content` | 多段思考内容 |
+| `messages[].tool_calls[].function.name/arguments` | 工具调用 |
 
 | 排除 | 原因 |
 |---|---|
-| `input_image` / `image` / `image_url` | base64，按长度算会虚高十几到上百倍 |
-| `input_file` / `document` / `input_audio` | 同上 |
-| `encrypted_content` / `redacted_thinking.data` / `signature` | 密文，长度没有意义 |
+| `image_url` / `video_url` / `document` / `input_audio` | 独立字段，不进 `content`；值多为 base64，按长度算会虚高十几到上百倍 |
+| `reasoning_signature` | 密文签名 |
+| `redacted_reasoning_content` | 密文 |
 | `compact.encrypted_content` | 压缩块只有密文 |
+| `cache_control` / `transformer_metadata` | 宿主内部帮助字段 |
 
-统计放在 `onAttempt` 而不是 `onRequest`：`onRequest` 拿到的是归一化后的统一请求，代码
-更简单，但在实测的 axonhub 版本里这个钩子不触发（同样的目录结构下 `onAttempt` 正常）。
-所以回到 `onAttempt`，按协议各自的结构解析。
+统计结果经 `ctx.state` 交给 `onAttempt`：宿主只在钩子成功返回时保存 state，所以
+`onRequest` 正常返回即可（`undefined` 也算成功返回）。`onAttempt` 拿不到 `chars`
+时不做决策，避免把缺失当成"对话很小"。
 
-## 会话识别
+⚠️ `onRequest` 在选路之前执行，此时 `ctx.attempt` 不存在，**不能按渠道过滤**。
+体量统计与渠道无关，渠道判断只在 `onAttempt` 里做。
+
+### 为什么不用 `onAttempt` 直接统计
+
+`onAttempt` 拿到的是各协议自己的上游 JSON，要为 responses、chat_completions、
+anthropic 各写一套解析，字段还分散在 `input[]` item、`content[]` block 等不同位置，
+容易漏。`onRequest` 的统一结构只要一套。
+
+## 会话识别## 会话识别
 
 按优先级：
 

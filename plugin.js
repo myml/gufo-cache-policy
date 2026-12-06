@@ -39,6 +39,22 @@ export function resolveSession(ctx, request) {
   }
 }
 
+// ---------- onRequest：统计对话体量 ----------
+//
+// 结果经 ctx.state 交给 onAttempt。宿主只在钩子成功返回时保存 state，
+// 所以这里必须正常返回（undefined 也算成功返回）。
+
+export function onRequest(ctx, request) {
+  if (!request || typeof request !== "object") return;
+  // 这里不按渠道过滤：onRequest 在选路之前执行，ctx.attempt 还不存在。
+  // 体量统计与渠道无关，渠道判断留给 onAttempt。
+  try {
+    ctx.state.chars = measure(request);
+  } catch {
+    // 统计失败就不写 state，onAttempt 会跳过本次决策
+  }
+}
+
 // ---------- onAttempt：注入 cache_persist ----------
 
 export function onAttempt(ctx, body) {
@@ -46,7 +62,10 @@ export function onAttempt(ctx, body) {
   const cfg = resolveConfig(ctx);
   if (!channelMatched(ctx, cfg)) return;
 
-  const chars = measure(body);
+  // onRequest 没跑（请求钩子未匹配或统计失败）时不做决策，
+  // 避免把 0 当成"对话很小"而误判成 below_floor。
+  const chars = toNonNeg(ctx.state && ctx.state.chars, -1);
+  if (chars < 0) return;
   const minChars = toNonNeg(cfg.minChars, 50) * 1000;
   const stepChars = toNonNeg(cfg.stepChars, 80) * 1000;
   const model = typeof body.model === "string" ? body.model : "";
@@ -157,59 +176,34 @@ function builtinSession(body) {
 
 // ---------- 体量统计 ----------
 //
-// 统计「对话正文有多少字符」，用于判断缓存值不值得写。按三种上游协议各自的结构
-// 累加，字段清单对照 axonhub 的 transformer 结构体核实：
-//   responses   llm/transformer/openai/responses/model.go  Item
-//   chat        llm/transformer/openai/model.go            Message
-//   anthropic   llm/transformer/anthropic/model.go         MessageContentBlock
+// 在 onRequest 里统计：那个钩子拿到的是已归一化的统一请求 llm.Request，
+// 三种上游协议在这里已经是同一个 messages[] 结构，只需一套解析。
+// 字段对照 llm/model.go 的 Request / Message / MessageContentPart / ReasoningItem，
+// 以及 llm/tools.go 的 ToolCall / Function。
 //
-// 只计人可读的文本：图片、音频、文档、密文一律不计。图像带 base64，
-// 按 JSON 长度算会让结果虚高十几倍到上百倍；encrypted_content、
-// redacted_thinking.data、signature 是密文，长度没有意义。
+// 只计人可读的文本。图片、视频、文档、音频在 MessageContentPart 里是独立字段，
+// 天然不进 content；它们的 URL 是 base64，按长度算会让结果虚高十几到上百倍。
+// ReasoningSignature、RedactedReasoningContent、Compact.EncryptedContent 是密文，
+// 长度没有意义。CacheControl、TransformerMetadata 是宿主内部帮助字段。
 
-// 二进制块类型：responses 用 input_image / input_file / input_audio，
-// anthropic 用 image / document / redacted_thinking。
-const BINARY_TYPES = new Set([
-  "input_image",
-  "image",
-  "input_file",
-  "file",
-  "document",
-  "input_audio",
-  "audio",
-  "redacted_thinking",
-  "image_generation_call",
-]);
-
-function measure(body) {
-  if (!body || typeof body !== "object") return 0;
+function measure(request) {
+  if (!request || !Array.isArray(request.messages)) return 0;
   let n = 0;
-  // responses 顶层 instructions
-  n += countText(body.instructions);
-  // anthropic 顶层 system
-  if (typeof body.system === "string") n += body.system.length;
-  else if (Array.isArray(body.system)) n += countParts(body.system);
-  // chat_completions 与 anthropic 都用 messages[]
-  if (Array.isArray(body.messages)) {
-    for (const message of body.messages) n += countMessage(message);
-  }
-  // responses 用 input
-  const input = body.input;
-  if (typeof input === "string") n += input.length;
-  else if (Array.isArray(input)) {
-    for (const item of input) n += countItem(item);
-  }
+  for (const message of request.messages) n += countMessage(message);
   return n;
 }
 
-// chat_completions / anthropic 的 message
 function countMessage(message) {
   if (!message || typeof message !== "object") return 0;
   let n = countContent(message.content);
-  // chat_completions 的思考内容（DeepSeek 用 reasoning_content，部分厂商用 reasoning）
+  // 思考内容：DeepSeek 用 reasoning_content，部分厂商用 reasoning
   n += countText(message.reasoning_content);
   n += countText(message.reasoning);
-  // chat_completions 的工具调用参数
+  // 多段思考内容，每一段带自己的签名（签名是密文，不计）
+  if (Array.isArray(message.reasoning_items)) {
+    for (const item of message.reasoning_items) n += countText(item && item.content);
+  }
+  // 工具调用：函数名与参数
   if (Array.isArray(message.tool_calls)) {
     for (const call of message.tool_calls) {
       const fn = call && call.function;
@@ -221,73 +215,21 @@ function countMessage(message) {
   return n;
 }
 
-// responses 的 input[] item
-function countItem(item) {
-  if (!item || typeof item !== "object") return 0;
-  if (BINARY_TYPES.has(item.type)) return 0;
-  let n = 0;
-  // message 的 content（字符串或内容块数组）
-  if (typeof item.content === "string") n += item.content.length;
-  else if (Array.isArray(item.content)) {
-    for (const part of item.content) n += countPart(part);
-  } else if (item.content && typeof item.content === "object") {
-    n += countPart(item.content);
-  }
-  // 文本块
-  n += countText(item.text);
-  // function_call_output / custom_tool_call_output 的 output
-  n += countText(item.output);
-  if (item.output && typeof item.output === "object" && !Array.isArray(item.output)) {
-    n += countContent(item.output);
-  }
-  // function_call 的 arguments
-  n += countText(item.arguments);
-  // custom_tool_call 的 input
-  n += countText(item.input);
-  // reasoning：summary[].text 与 reasoning_content 是明文，
-  // encrypted_content 是密文（不在下面统计）
-  if (Array.isArray(item.summary)) {
-    for (const part of item.summary) n += countText(part && part.text);
-  }
-  n += countContent(item.reasoning_content);
-  // compaction / compaction_summary 的明文
-  if (item.type === "compaction" || item.type === "compaction_summary") {
-    n += countText(item.text);
-    n += countContent(item.content);
-  }
-  return n;
-}
-
+// MessageContent 有自定义 MarshalJSON：单段文本序列化成字符串，
+// 多段序列化成数组，不是 {content: ...} 对象。JS 侧按序列化后的形态解析。
 function countContent(content) {
   if (typeof content === "string") return content.length;
-  if (Array.isArray(content)) return countParts(content);
-  if (content && typeof content === "object") return countPart(content);
-  return 0;
-}
-
-function countParts(parts) {
+  if (!Array.isArray(content)) return 0;
   let n = 0;
-  for (const part of parts) n += countPart(part);
+  for (const part of content) n += countPart(part);
   return n;
 }
 
-// 单个内容块：text / thinking / tool_use.input / tool_result.content
 function countPart(part) {
   if (!part || typeof part !== "object") return 0;
-  if (BINARY_TYPES.has(part.type)) return 0;
   let n = countText(part.text);
-  // anthropic 的思考块：thinking 是明文，signature 是密文
-  n += countText(part.thinking);
-  // anthropic 的 tool_use：input 是 JSON 对象
-  if (part.input !== undefined && part.input !== null && typeof part.input !== "string") {
-    try {
-      n += JSON.stringify(part.input).length;
-    } catch {
-      // 循环引用等异常结构忽略
-    }
-  }
-  // anthropic 的 tool_result 内容
-  n += countContent(part.content);
+  // 压缩块的明文（EncryptedContent 是密文，不计）
+  if (part.compact) n += countText(part.compact.created_by);
   return n;
 }
 
