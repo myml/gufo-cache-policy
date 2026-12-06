@@ -105,7 +105,7 @@ function row(record) {
     cell(sourceText(record.source, text), "source"),
     cell(record.channelName || "—", "channel"),
     cell(record.model || "—", "model"),
-    cell(record.sessionKey || "—", "key"),
+    cell(record.identity || "—", "fullkey"),
   );
   tr.title = record.apiFormat ? `${record.apiFormat}` : "";
   return tr;
@@ -144,7 +144,7 @@ function parseRecord(entry) {
     lastChars: numberOr(body.lastChars, 0),
     growth: body.growth == null ? null : numberOr(body.growth, 0),
     source: typeof body.source === "string" ? body.source : "",
-    sessionKey: typeof body.sessionKey === "string" ? body.sessionKey : "",
+    identity: typeof body.identity === "string" ? body.identity : "",
     model: typeof body.model === "string" ? body.model : "",
     channelName: typeof body.channelName === "string" ? body.channelName : "",
   };

@@ -73,16 +73,19 @@ export function onAttempt(ctx, body) {
   const key = "cp:" + model + ":" + identity;
   const last = toNonNeg(ctx.kv.get(key), 0);
   const growth = last > 0 ? chars - last : null;
-  const fields = { chars, lastChars: last, minChars, stepChars, growth, source: identitySource(ctx, body), sessionKey: shortKey(key) };
+  const fields = { chars, lastChars: last, minChars, stepChars, growth, source: identitySource(ctx, body), identity };
 
-  // 上下文变短：旧检查点覆盖的是压缩前那段，已经不能复用。此时要立刻写一份
-  // 新的，否则磁盘上一直留着过期的长上下文，重启恢复后命中率反而更差。
-  // 基线也同时下移到当前长度，避免压缩后又被 throttled 拦住。
+  // 上下文变短：可能是压缩，也可能是同一会话标识下交替发出的两段上下文。
+  // 两种情况都只把基线下移到当前长度，不写盘：
+  //   真压缩时，磁盘上那份覆盖的是压缩前那段，本来也复不上，交给下面的
+  //   below_floor / throttled 决定何时写新的；
+  //   交替发送时，如果在这里写，两个上下文每轮都会各写一次，白白翻倍。
+  // 基线必须跟着下移，否则交替场景下被拉低的基线会让另一路每轮都越界。
   if (chars < last) {
     ctx.kv.set(key, String(chars));
-    log(ctx, "persist", { ...fields, reason: "compacted" });
-    remember(ctx, cfg, { ...fields, reason: "compacted" });
-    return;
+    log(ctx, "skip", { ...fields, reason: "shrank" });
+    remember(ctx, cfg, { ...fields, reason: "shrank" });
+    return withPersist(body, false);
   }
 
   if (chars < minChars) {
@@ -238,11 +241,6 @@ function identitySource(ctx, body) {
 }
 
 // 会话键可能含上下文信息，只记录前缀与长度
-function shortKey(key) {
-  if (key.length <= 24) return key;
-  return key.slice(0, 20) + "…(" + key.length + ")";
-}
-
 // 兜底用的会话指纹：只在协议锚点和请求头都没有时才走这里。
 // 只取第一条带文本的消息，且最多检查 20 条，避免在超长对话或全部是
 // 多模态块时把整个 body 走一遍。
@@ -307,7 +305,7 @@ function remember(ctx, cfg, fields) {
       minChars: fields.minChars,
       stepChars: fields.stepChars,
       source: fields.source,
-      sessionKey: fields.sessionKey,
+      identity: fields.identity,
       model: ctx.request && typeof ctx.request.model === "string" ? ctx.request.model : "",
       apiFormat: ctx.request && typeof ctx.request.apiFormat === "string" ? ctx.request.apiFormat : "",
       requestType: ctx.request && typeof ctx.request.requestType === "string" ? ctx.request.requestType : "",

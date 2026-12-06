@@ -11,7 +11,7 @@ const COPY = {
     head: {
       at: "Time", reason: "Decision", chars: "Chars", lastChars: "Prev",
       growth: "Growth", source: "Session", channelName: "Channel",
-      model: "Model", sessionKey: "Key",
+      model: "Model", identity: "Identity",
     },
     fLast: "previous",
     fGrowth: "growth",
@@ -23,6 +23,7 @@ const COPY = {
       write: "write",
       below_floor: "too small",
       throttled: "throttled",
+      shrank: "shrank",
     },
     srcBuiltin: "built-in",
     srcHeader: "header",
@@ -40,7 +41,7 @@ const COPY = {
     head: {
       at: "时间", reason: "决策", chars: "字符", lastChars: "上次",
       growth: "增量", source: "会话来源", channelName: "渠道",
-      model: "模型", sessionKey: "会话键",
+      model: "模型", identity: "会话标识",
     },
     fLast: "上次",
     fGrowth: "增量",
@@ -52,6 +53,7 @@ const COPY = {
       write: "写盘",
       below_floor: "体量不足",
       throttled: "未达间隔",
+      shrank: "上下文变短",
     },
     srcBuiltin: "协议内置",
     srcHeader: "请求头",

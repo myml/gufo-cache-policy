@@ -164,6 +164,16 @@ td.key {
   color: var(--muted);
 }
 
+/* 完整 key 不截断：排查会话冲突时要看全，靠换行而不是省略号 */
+td.fullkey {
+  max-width: 420px;
+  white-space: normal;
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .badge {
   display: inline-block;
   padding: 1px 8px;

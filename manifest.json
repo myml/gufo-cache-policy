@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "local.gufo-cache-policy",
   "name": "Gufo 缓存写入策略",
-  "version": "2.4.1",
+  "version": "2.5.0",
   "description": "按对话体量决定是否允许 gufo 写盘缓存：低于阈值或增量不足时注入 cache_persist=false。",
   "axonhubVersion": "^1.0.0",
   "pluginApiVersion": 1,
