@@ -176,15 +176,16 @@ function builtinSession(body) {
 
 // ---------- 体量统计 ----------
 //
-// 在 onRequest 里统计：那个钩子拿到的是已归一化的统一请求 llm.Request，
-// 三种上游协议在这里已经是同一个 messages[] 结构，只需一套解析。
-// 字段对照 llm/model.go 的 Request / Message / MessageContentPart / ReasoningItem，
-// 以及 llm/tools.go 的 ToolCall / Function。
+// 在 onRequest 里统计：钩子拿到的是已归一化的统一请求 llm.Request，三种上游协议
+// 到这里都是同一个 messages[] 结构，只需一套解析。字段对照 llm/model.go：
+//   Message               content、reasoning_content、reasoning、reasoning_items、tool_calls
+//   MessageContentPart    text 是唯一明文；image_url / video_url / document /
+//                         input_audio / compact / cache_control / transformer_metadata
+//                         都是别的字段，且 compact 只有密文，天然不进 text
 //
-// 只计人可读的文本。图片、视频、文档、音频在 MessageContentPart 里是独立字段，
-// 天然不进 content；它们的 URL 是 base64，按长度算会让结果虚高十几到上百倍。
-// ReasoningSignature、RedactedReasoningContent、Compact.EncryptedContent 是密文，
-// 长度没有意义。CacheControl、TransformerMetadata 是宿主内部帮助字段。
+// 只数文本，不数 base64 与密文：图片 URL 动辄几 MB，按长度算会让结果虚高
+// 十几到上百倍；reasoning_signature、redacted_reasoning_content 是密文，
+// 长度没有意义。
 
 function measure(request) {
   if (!request || !Array.isArray(request.messages)) return 0;
@@ -195,41 +196,30 @@ function measure(request) {
 
 function countMessage(message) {
   if (!message || typeof message !== "object") return 0;
+  // MessageContent 有自定义 MarshalJSON：单段文本序列化成字符串，多段成数组
   let n = countContent(message.content);
   // 思考内容：DeepSeek 用 reasoning_content，部分厂商用 reasoning
   n += countText(message.reasoning_content);
   n += countText(message.reasoning);
-  // 多段思考内容，每一段带自己的签名（签名是密文，不计）
-  if (Array.isArray(message.reasoning_items)) {
-    for (const item of message.reasoning_items) n += countText(item && item.content);
-  }
+  // 多段思考内容（签名是密文，在 ReasoningItem.signature 里，不计）
+  n += sumBy(message.reasoning_items, (item) => countText(item && item.content));
   // 工具调用：函数名与参数
-  if (Array.isArray(message.tool_calls)) {
-    for (const call of message.tool_calls) {
-      const fn = call && call.function;
-      if (!fn) continue;
-      n += countText(fn.name);
-      n += countText(fn.arguments);
-    }
-  }
+  n += sumBy(message.tool_calls, (call) => {
+    const fn = call && call.function;
+    return fn ? countText(fn.name) + countText(fn.arguments) : 0;
+  });
   return n;
 }
 
-// MessageContent 有自定义 MarshalJSON：单段文本序列化成字符串，
-// 多段序列化成数组，不是 {content: ...} 对象。JS 侧按序列化后的形态解析。
 function countContent(content) {
   if (typeof content === "string") return content.length;
-  if (!Array.isArray(content)) return 0;
-  let n = 0;
-  for (const part of content) n += countPart(part);
-  return n;
+  return sumBy(content, (part) => countText(part && part.text));
 }
 
-function countPart(part) {
-  if (!part || typeof part !== "object") return 0;
-  let n = countText(part.text);
-  // 压缩块的明文（EncryptedContent 是密文，不计）
-  if (part.compact) n += countText(part.compact.created_by);
+function sumBy(items, fn) {
+  if (!Array.isArray(items)) return 0;
+  let n = 0;
+  for (const item of items) n += fn(item);
   return n;
 }
 

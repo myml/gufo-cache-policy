@@ -43,19 +43,17 @@ chars - last < stepChars    -> 注入 cache_persist=false（写盘太勤，跳�
 
 | 计入 | 说明 |
 |---|---|
-| `messages[].content` | 正文，字符串或内容块数组 |
+| `messages[].content` | 正文，字符串或内容块数组里的 `text` |
 | `messages[].reasoning_content` | DeepSeek 系思考内容 |
 | `messages[].reasoning` | 部分厂商的思考内容 |
 | `messages[].reasoning_items[].content` | 多段思考内容 |
-| `messages[].tool_calls[].function.name/arguments` | 工具调用 |
+| `messages[].tool_calls[].function.name` / `.arguments` | 工具调用 |
 
-| 排除 | 原因 |
-|---|---|
-| `image_url` / `video_url` / `document` / `input_audio` | 独立字段，不进 `content`；值多为 base64，按长度算会虚高十几到上百倍 |
-| `reasoning_signature` | 密文签名 |
-| `redacted_reasoning_content` | 密文 |
-| `compact.encrypted_content` | 压缩块只有密文 |
-| `cache_control` / `transformer_metadata` | 宿主内部帮助字段 |
+只数文本字段，其余一概不数。`MessageContentPart` 里除 `text` 外都是别的字段
+（`image_url`、`video_url`、`document`、`input_audio`、`compact`、`cache_control`、
+`transformer_metadata`），本来就不会混进 `text`；而其中的值多为 base64（图片动辄
+几 MB）或密文（`compact` 只有 `encrypted_content`），按长度算会让结果虚高十几到上百倍。
+`reasoning_signature`、`redacted_reasoning_content` 是密文，长度没有意义。
 
 统计结果经 `ctx.state` 交给 `onAttempt`：宿主只在钩子成功返回时保存 state，所以
 `onRequest` 正常返回即可（`undefined` 也算成功返回）。`onAttempt` 拿不到 `chars`
