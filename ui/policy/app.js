@@ -78,7 +78,8 @@ async function refresh() {
     after = page.nextCursor;
     if (!after) break;
   }
-  collected.sort((a, b) => b.seq - a.seq);
+  // 记录键是时间戳，按 at 倒序即最新在前；seq 只用于兼容旧记录。
+  collected.sort((a, b) => (b.at || "").localeCompare(a.at || "") || b.seq - a.seq);
   records = collected;
   status.textContent = "";
   render();

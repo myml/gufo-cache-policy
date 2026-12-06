@@ -84,23 +84,23 @@ export function onAttempt(ctx, body) {
   if (chars < last) {
     ctx.kv.set(key, String(chars));
     log(ctx, "skip", { ...fields, reason: "shrank" });
-    remember(ctx, cfg, { ...fields, reason: "shrank" });
+    remember(ctx, { ...fields, reason: "shrank" });
     return withPersist(body, false);
   }
 
   if (chars < minChars) {
     log(ctx, "skip", { ...fields, reason: "below_floor" });
-    remember(ctx, cfg, { ...fields, reason: "below_floor" });
+    remember(ctx, { ...fields, reason: "below_floor" });
     return withPersist(body, false);
   }
   if (last > 0 && chars - last < stepChars) {
     log(ctx, "skip", { ...fields, reason: "throttled" });
-    remember(ctx, cfg, { ...fields, reason: "throttled" });
+    remember(ctx, { ...fields, reason: "throttled" });
     return withPersist(body, false);
   }
   ctx.kv.set(key, String(chars));
   log(ctx, "persist", { ...fields, reason: "write" });
-  remember(ctx, cfg, { ...fields, reason: "write" });
+  remember(ctx, { ...fields, reason: "write" });
 }
 
 // ---------- 配置 ----------
@@ -291,12 +291,14 @@ function withPersist(body, value) {
 }
 
 // ---------- 决策记录：供插件页面展示 ----------
+//
+// 写入配额很紧：宿主限制每个插件每分钟 60 次 kv 写、单次调用 10 次。
+// 所以每条决策只写一次 kv —— 记录键用时间戳构造，不再单独维护 seq 计数器。
+// 按 seq 自增的话，并发请求会读到同一个序号并互相覆盖。
 
-function remember(ctx, cfg, fields) {
+function remember(ctx, fields) {
   try {
-    const seq = nextSeq(ctx);
     const record = {
-      seq,
       at: new Date().toISOString(),
       reason: fields.reason,
       chars: fields.chars,
@@ -313,45 +315,63 @@ function remember(ctx, cfg, fields) {
       channelId: ctx.attempt && ctx.attempt.channel ? ctx.attempt.channel.id : null,
       channelName: ctx.attempt && ctx.attempt.channel ? ctx.attempt.channel.name : "",
     };
-    ctx.kv.set(recordKey(seq), JSON.stringify(record));
-    // 批次边界才清理，见 trim()
-    if (seq % TRIM_BATCH === 0) trim(ctx, TRIM_KEEP);
+    ctx.kv.set(recordKey(record.at), JSON.stringify(record));
   } catch (err) {
-    try {
-      ctx.log.warn("decision was not stored");
-    } catch (_) {
-      // 忽略
+    warnOnce(ctx, "decision was not stored: " + errorText(err));
+    return;
+  }
+  trim(ctx);
+}
+
+// 键必须是定宽、可按字典序比较的：服务端按 key 升序返回，最老的排最前，
+// 这样清理只要从前往后删就是删最老的。
+function recordKey(at) {
+  return "d." + at.replace(/[^0-9]/g, "");
+}
+
+// 保留的记录数。
+const TRIM_KEEP = 90;
+// 宿主 kv.list 单页上限 100。要"删到固定条数"必须先知道总量，所以翻页数。
+// 单次调用最多 10 次 kv 写（1 写记录 + 若干删除），删满配额就停，
+// 下一次 trim 接着削，不会因为单次配额而永远削不下去。
+const TRIM_PAGE_MAX = 100;
+const TRIM_MAX_PAGES = 4;
+const TRIM_MAX_DELETE = 9;
+
+// 削到 TRIM_KEEP 条：每次都按当前总量算要删多少，而不是每次删固定条数。
+// 服务的列表按 key 升序返回，key 是定宽时间戳，所以从头删就是删最老的。
+function trim(ctx) {
+  try {
+    const keys = [];
+    let after;
+    for (let i = 0; i < TRIM_MAX_PAGES; i++) {
+      const page = ctx.kv.list({ prefix: "d.", first: TRIM_PAGE_MAX, after });
+      const entries = page && page.entries ? page.entries : [];
+      for (const entry of entries) {
+        if (entry && entry.key) keys.push(entry.key);
+      }
+      // 不满页说明已到末尾，总量就是 keys.length。
+      if (entries.length < TRIM_PAGE_MAX) break;
+      after = entries[entries.length - 1].key;
     }
+    const count = Math.min(keys.length - TRIM_KEEP, TRIM_MAX_DELETE);
+    for (let i = 0; i < count; i++) ctx.kv.delete(keys[i]);
+  } catch (err) {
+    warnOnce(ctx, "trim failed: " + errorText(err));
   }
 }
 
-function nextSeq(ctx) {
-  const raw = ctx.kv.get("seq");
-  const current = raw == null || raw === "" ? 0 : Number(raw);
-  const seq = Number.isFinite(current) && current >= 0 ? Math.floor(current) + 1 : 1;
-  ctx.kv.set("seq", String(seq));
-  return seq;
-}
-
-// 清理超出保留量的记录。kv.list 会一次拉回整页，没必要每写一条都做，
-// 所以只在序号正好落在批次边界时执行：总量最多超出 TRIM_BATCH 条，
-// 而列页面的开销降到 1/TRIM_BATCH。
-const TRIM_KEEP = 100;
-const TRIM_BATCH = 10;
-
-function trim(ctx, keep) {
-  const page = ctx.kv.list({ prefix: "d.", first: keep + TRIM_BATCH });
-  const entries = page && page.entries ? page.entries : [];
-  let extra = entries.length - keep;
-  if (extra > 6) extra = 6;
-  for (let i = 0; i < extra; i++) {
-    if (entries[i] && entries[i].key) ctx.kv.delete(entries[i].key);
+function warnOnce(ctx, message) {
+  try {
+    ctx.log.warn(message);
+  } catch {
+    // 忽略
   }
 }
 
-function recordKey(seq) {
-  const digits = String(seq);
-  return "d." + "0000000000".slice(0, Math.max(0, 10 - digits.length)) + digits;
+function errorText(err) {
+  if (!err) return "unknown";
+  return typeof err.message === "string" ? err.message : String(err);
 }
 
 function log(ctx, event, fields) {
