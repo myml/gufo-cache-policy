@@ -31,6 +31,37 @@ chars - last < stepChars    -> 注入 cache_persist=false（写盘太勤，跳�
 只有 `below_floor` 和 `throttled` 两个分支会注入 `false`，写盘分支返回 `undefined`，
 不改变上游请求。
 
+`chars` 变小时（上下文被压缩）沿用旧基线会算出负的增长值。这时直接把基线下移到当前
+长度并立刻写一份新的：磁盘上那份覆盖的是压缩前那段，已经不能复用，留着反而拖慢恢复。
+
+## 体量统计什么
+
+统计的是“对话正文有多少字符”，按三种上游协议的结构分别累加，字段清单对照 axonhub 的
+transformer 结构体（`llm/transformer/openai/responses/model.go`、`openai/model.go`、
+`anthropic/model.go`）逐一核实：
+
+| 计入 | 说明 |
+|---|---|
+| `messages[].content` / `input[].content` 的文本 | 正文 |
+| `instructions`、`system` | 系统提示 |
+| `reasoning_content`、`reasoning`、`reasoning_items[].content` | 思考内容（明文） |
+| `reasoning.summary[].text` | responses 的思考摘要 |
+| `tool_calls[].function.arguments`、`function_call.arguments` | 工具调用参数 |
+| `function_call_output.output` | 工具返回 |
+| `thinking.thinking` | anthropic 的思考 |
+| `tool_use.input`、`tool_result.content` | anthropic 的工具往返 |
+
+| 排除 | 原因 |
+|---|---|
+| `input_image` / `image` / `image_url` | base64，按长度算会虚高十几到上百倍 |
+| `input_file` / `document` / `input_audio` | 同上 |
+| `encrypted_content` / `redacted_thinking.data` / `signature` | 密文，长度没有意义 |
+| `compact.encrypted_content` | 压缩块只有密文 |
+
+统计放在 `onAttempt` 而不是 `onRequest`：`onRequest` 拿到的是归一化后的统一请求，代码
+更简单，但在实测的 axonhub 版本里这个钩子不触发（同样的目录结构下 `onAttempt` 正常）。
+所以回到 `onAttempt`，按协议各自的结构解析。
+
 ## 会话识别
 
 按优先级：

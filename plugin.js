@@ -46,23 +46,32 @@ export function onAttempt(ctx, body) {
   const cfg = resolveConfig(ctx);
   if (!channelMatched(ctx, cfg)) return;
 
+  const chars = measure(body);
   const minChars = toNonNeg(cfg.minChars, 50) * 1000;
   const stepChars = toNonNeg(cfg.stepChars, 80) * 1000;
   const model = typeof body.model === "string" ? body.model : "";
-  const chars = measure(body);
   const identity = sessionOf(ctx, body);
   const key = "cp:" + model + ":" + identity;
   const last = toNonNeg(ctx.kv.get(key), 0);
-  const belowFloor = chars < minChars;
-  const notGrownEnough = last > 0 && chars - last < stepChars;
-  const fields = { chars, lastChars: last, minChars, stepChars, growth: last > 0 ? chars - last : null, source: identitySource(ctx, body), sessionKey: shortKey(key) };
+  const growth = last > 0 ? chars - last : null;
+  const fields = { chars, lastChars: last, minChars, stepChars, growth, source: identitySource(ctx, body), sessionKey: shortKey(key) };
 
-  if (belowFloor) {
+  // 上下文变短：旧检查点覆盖的是压缩前那段，已经不能复用。此时要立刻写一份
+  // 新的，否则磁盘上一直留着过期的长上下文，重启恢复后命中率反而更差。
+  // 基线也同时下移到当前长度，避免压缩后又被 throttled 拦住。
+  if (chars < last) {
+    ctx.kv.set(key, String(chars));
+    log(ctx, "persist", { ...fields, reason: "compacted" });
+    remember(ctx, cfg, { ...fields, reason: "compacted" });
+    return;
+  }
+
+  if (chars < minChars) {
     log(ctx, "skip", { ...fields, reason: "below_floor" });
     remember(ctx, cfg, { ...fields, reason: "below_floor" });
     return withPersist(body, false);
   }
-  if (notGrownEnough) {
+  if (last > 0 && chars - last < stepChars) {
     log(ctx, "skip", { ...fields, reason: "throttled" });
     remember(ctx, cfg, { ...fields, reason: "throttled" });
     return withPersist(body, false);
@@ -146,69 +155,144 @@ function builtinSession(body) {
   return "";
 }
 
-// ---------- 体量统计：三种协议 ----------
+// ---------- 体量统计 ----------
+//
+// 统计「对话正文有多少字符」，用于判断缓存值不值得写。按三种上游协议各自的结构
+// 累加，字段清单对照 axonhub 的 transformer 结构体核实：
+//   responses   llm/transformer/openai/responses/model.go  Item
+//   chat        llm/transformer/openai/model.go            Message
+//   anthropic   llm/transformer/anthropic/model.go         MessageContentBlock
+//
+// 只计人可读的文本：图片、音频、文档、密文一律不计。图像带 base64，
+// 按 JSON 长度算会让结果虚高十几倍到上百倍；encrypted_content、
+// redacted_thinking.data、signature 是密文，长度没有意义。
+
+// 二进制块类型：responses 用 input_image / input_file / input_audio，
+// anthropic 用 image / document / redacted_thinking。
+const BINARY_TYPES = new Set([
+  "input_image",
+  "image",
+  "input_file",
+  "file",
+  "document",
+  "input_audio",
+  "audio",
+  "redacted_thinking",
+  "image_generation_call",
+]);
 
 function measure(body) {
-  // 1) openai/chat_completions 与 anthropic/messages 都用 messages[]
-  // 2) anthropic 的顶层 system 也要算（消息数组里没有）
+  if (!body || typeof body !== "object") return 0;
   let n = 0;
-  if (Array.isArray(body.messages)) n += sizeOfMessages(body.messages);
+  // responses 顶层 instructions
+  n += countText(body.instructions);
+  // anthropic 顶层 system
   if (typeof body.system === "string") n += body.system.length;
-  else if (Array.isArray(body.system)) n += sizeOfContent(body.system);
-
-  // 3) openai/responses 用 input（字符串或 Item 数组）
+  else if (Array.isArray(body.system)) n += countParts(body.system);
+  // chat_completions 与 anthropic 都用 messages[]
+  if (Array.isArray(body.messages)) {
+    for (const message of body.messages) n += countMessage(message);
+  }
+  // responses 用 input
   const input = body.input;
   if (typeof input === "string") n += input.length;
-  else if (Array.isArray(input)) n += sizeOfItems(input);
-
-  // 4) responses 的 instructions
-  if (typeof body.instructions === "string") n += body.instructions.length;
-
-  return n;
-}
-
-function sizeOfMessages(messages) {
-  let n = 0;
-  for (const m of messages) n += sizeOfContent(m?.content);
-  return n;
-}
-
-function sizeOfContent(content) {
-  if (typeof content === "string") return content.length;
-  if (Array.isArray(content)) {
-    let n = 0;
-    for (const part of content) n += sizeOfPart(part);
-    return n;
+  else if (Array.isArray(input)) {
+    for (const item of input) n += countItem(item);
   }
-  if (content && typeof content === "object") return sizeOfPart(content);
+  return n;
+}
+
+// chat_completions / anthropic 的 message
+function countMessage(message) {
+  if (!message || typeof message !== "object") return 0;
+  let n = countContent(message.content);
+  // chat_completions 的思考内容（DeepSeek 用 reasoning_content，部分厂商用 reasoning）
+  n += countText(message.reasoning_content);
+  n += countText(message.reasoning);
+  // chat_completions 的工具调用参数
+  if (Array.isArray(message.tool_calls)) {
+    for (const call of message.tool_calls) {
+      const fn = call && call.function;
+      if (!fn) continue;
+      n += countText(fn.name);
+      n += countText(fn.arguments);
+    }
+  }
+  return n;
+}
+
+// responses 的 input[] item
+function countItem(item) {
+  if (!item || typeof item !== "object") return 0;
+  if (BINARY_TYPES.has(item.type)) return 0;
+  let n = 0;
+  // message 的 content（字符串或内容块数组）
+  if (typeof item.content === "string") n += item.content.length;
+  else if (Array.isArray(item.content)) {
+    for (const part of item.content) n += countPart(part);
+  } else if (item.content && typeof item.content === "object") {
+    n += countPart(item.content);
+  }
+  // 文本块
+  n += countText(item.text);
+  // function_call_output / custom_tool_call_output 的 output
+  n += countText(item.output);
+  if (item.output && typeof item.output === "object" && !Array.isArray(item.output)) {
+    n += countContent(item.output);
+  }
+  // function_call 的 arguments
+  n += countText(item.arguments);
+  // custom_tool_call 的 input
+  n += countText(item.input);
+  // reasoning：summary[].text 与 reasoning_content 是明文，
+  // encrypted_content 是密文（不在下面统计）
+  if (Array.isArray(item.summary)) {
+    for (const part of item.summary) n += countText(part && part.text);
+  }
+  n += countContent(item.reasoning_content);
+  // compaction / compaction_summary 的明文
+  if (item.type === "compaction" || item.type === "compaction_summary") {
+    n += countText(item.text);
+    n += countContent(item.content);
+  }
+  return n;
+}
+
+function countContent(content) {
+  if (typeof content === "string") return content.length;
+  if (Array.isArray(content)) return countParts(content);
+  if (content && typeof content === "object") return countPart(content);
   return 0;
 }
 
-function sizeOfPart(part) {
-  if (!part || typeof part !== "object") return 0;
-  // Anthropic / OpenAI 文本块
-  if (typeof part.text === "string") return part.text.length;
-  // 图像、工具结果等：按 JSON 近似，避免漏算
-  try {
-    return JSON.stringify(part).length;
-  } catch {
-    return 0;
-  }
+function countParts(parts) {
+  let n = 0;
+  for (const part of parts) n += countPart(part);
+  return n;
 }
 
-function sizeOfItems(items) {
-  let n = 0;
-  for (const item of items) {
-    if (!item || typeof item !== "object") continue;
-    if (typeof item.content === "string") n += item.content.length;
-    else if (Array.isArray(item.content)) n += sizeOfItems(item.content);
-    else if (item.content && typeof item.content === "object") n += sizeOfContent(item.content);
-    if (typeof item.text === "string") n += item.text.length;
-    if (typeof item.output === "string") n += item.output.length;
-    // function_call / function_call_output 等
-    if (typeof item.arguments === "string") n += item.arguments.length;
+// 单个内容块：text / thinking / tool_use.input / tool_result.content
+function countPart(part) {
+  if (!part || typeof part !== "object") return 0;
+  if (BINARY_TYPES.has(part.type)) return 0;
+  let n = countText(part.text);
+  // anthropic 的思考块：thinking 是明文，signature 是密文
+  n += countText(part.thinking);
+  // anthropic 的 tool_use：input 是 JSON 对象
+  if (part.input !== undefined && part.input !== null && typeof part.input !== "string") {
+    try {
+      n += JSON.stringify(part.input).length;
+    } catch {
+      // 循环引用等异常结构忽略
+    }
   }
+  // anthropic 的 tool_result 内容
+  n += countContent(part.content);
   return n;
+}
+
+function countText(value) {
+  return typeof value === "string" ? value.length : 0;
 }
 
 // ---------- 工具 ----------
@@ -227,21 +311,35 @@ function shortKey(key) {
   return key.slice(0, 20) + "…(" + key.length + ")";
 }
 
+// 兜底用的会话指纹：只在协议锚点和请求头都没有时才走这里。
+// 只取第一条带文本的消息，且最多检查 20 条，避免在超长对话或全部是
+// 多模态块时把整个 body 走一遍。
+const FIRST_TEXT_LIMIT = 200;
+const FIRST_TEXT_SCAN = 20;
+
+function firstTextPart(content) {
+  if (typeof content === "string") return content.slice(0, FIRST_TEXT_LIMIT);
+  if (!Array.isArray(content)) return "";
+  for (const part of content) {
+    if (typeof part?.text === "string" && part.text) {
+      return part.text.slice(0, FIRST_TEXT_LIMIT);
+    }
+  }
+  return "";
+}
+
 function firstText(body) {
   const messages = body.messages;
-  if (Array.isArray(messages)) {
-    for (const m of messages) {
-      if (typeof m?.content === "string") return m.content.slice(0, 200);
+  const list = Array.isArray(messages) ? messages : Array.isArray(body.input) ? body.input : null;
+  if (list) {
+    const scan = Math.min(list.length, FIRST_TEXT_SCAN);
+    for (let i = 0; i < scan; i++) {
+      const text = firstTextPart(list[i]?.content);
+      if (text) return text;
     }
     return "";
   }
-  const input = body.input;
-  if (typeof input === "string") return input.slice(0, 200);
-  if (Array.isArray(input)) {
-    for (const item of input) {
-      if (typeof item?.content === "string") return item.content.slice(0, 200);
-    }
-  }
+  if (typeof body.input === "string") return body.input.slice(0, FIRST_TEXT_LIMIT);
   return "";
 }
 
@@ -286,7 +384,8 @@ function remember(ctx, cfg, fields) {
       channelName: ctx.attempt && ctx.attempt.channel ? ctx.attempt.channel.name : "",
     };
     ctx.kv.set(recordKey(seq), JSON.stringify(record));
-    trim(ctx, 100);
+    // 批次边界才清理，见 trim()
+    if (seq % TRIM_BATCH === 0) trim(ctx, TRIM_KEEP);
   } catch (err) {
     try {
       ctx.log.warn("decision was not stored");
@@ -304,8 +403,14 @@ function nextSeq(ctx) {
   return seq;
 }
 
+// 清理超出保留量的记录。kv.list 会一次拉回整页，没必要每写一条都做，
+// 所以只在序号正好落在批次边界时执行：总量最多超出 TRIM_BATCH 条，
+// 而列页面的开销降到 1/TRIM_BATCH。
+const TRIM_KEEP = 100;
+const TRIM_BATCH = 10;
+
 function trim(ctx, keep) {
-  const page = ctx.kv.list({ prefix: "d.", first: 100 });
+  const page = ctx.kv.list({ prefix: "d.", first: keep + TRIM_BATCH });
   const entries = page && page.entries ? page.entries : [];
   let extra = entries.length - keep;
   if (extra > 6) extra = 6;
