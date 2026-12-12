@@ -95,12 +95,12 @@ function decide(ctx, body, cfg) {
   if (chars < 0) return settle(ctx, body, true);
   const minChars = toNonNeg(cfg.minChars, 50) * 1000;
   const stepChars = toNonNeg(cfg.stepChars, 80) * 1000;
-  const model = typeof body.model === "string" ? body.model : "";
+  const model = upstreamModel(ctx, body);
   const identity = sessionOf(ctx, body);
   const key = "cp:" + model + ":" + identity;
   const last = toNonNeg(ctx.kv.get(key), 0);
   const growth = last > 0 ? chars - last : null;
-  const fields = { chars, lastChars: last, minChars, stepChars, growth, source: identitySource(ctx, body), identity };
+  const fields = { chars, lastChars: last, minChars, stepChars, growth, source: identitySource(ctx, body), identity, model };
 
   // 上下文变短：可能是压缩，也可能是同一会话标识下交替发出的两段上下文。
   // 两种情况都只把基线下移到当前长度，不写盘：
@@ -203,6 +203,26 @@ function builtinSession(body) {
   if (typeof userID === "string" && userID) return "u:" + hash(userID);
 
   return "";
+}
+
+// ---------- 基线键里的模型 ----------
+//
+// 基线桶是 "cp:<实际上游模型>:<会话标识>"。模型必须是上游实际模型，不能是
+// 下游请求名：宿主在调 onAttempt 之前已经把 llm.Request.Model 换成渠道里的
+// 实际模型（orchestrator/outbound.go），所以 ctx.attempt.model 与转换后的
+// body.model 是同一个值。
+//
+// 但 body 不一定带 model，宿主文档要求从 ctx.attempt.model 读。缺失时会退化成
+// "cp::<identity>"，所有取不到模型名的会话挤进同一个桶，互相把基线下移，该写
+// 的反而写不了。命名的大小写不一致同理：同一个模型被写成 Qwen3.5-27B 和
+// qwen3.5-27b 就是两个桶，交替越界、每轮各写一次，写盘量翻倍。
+//
+// 不把渠道放进键：同一模型换渠道重试时那会变成两个桶，各写一次。
+function upstreamModel(ctx, body) {
+  const fromAttempt =
+    ctx && ctx.attempt && typeof ctx.attempt.model === "string" ? ctx.attempt.model : "";
+  const fromBody = body && typeof body.model === "string" ? body.model : "";
+  return (fromAttempt || fromBody).trim().toLowerCase();
 }
 
 // ---------- 体量统计 ----------
@@ -336,7 +356,10 @@ function remember(ctx, fields) {
       stepChars: fields.stepChars,
       source: fields.source,
       identity: fields.identity,
-      model: ctx.request && typeof ctx.request.model === "string" ? ctx.request.model : "",
+      // 记基线键里用的那个模型（上游实际模型），不是 ctx.request.model
+      // （下游请求名）。两者不一致时，日志页上会看到同一会话分属两个模型，
+      // 误以为键是按下游名分的。
+      model: typeof fields.model === "string" ? fields.model : "",
       apiFormat: ctx.request && typeof ctx.request.apiFormat === "string" ? ctx.request.apiFormat : "",
       requestType: ctx.request && typeof ctx.request.requestType === "string" ? ctx.request.requestType : "",
       apiKeyId: ctx.request && typeof ctx.request.apiKeyId === "number" ? ctx.request.apiKeyId : null,
