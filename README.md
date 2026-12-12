@@ -31,6 +31,14 @@ chars - last < stepChars    -> 注入 cache_persist=false（写盘太勤，跳�
 只有 `below_floor` 和 `throttled` 两个分支会注入 `false`，写盘分支返回 `undefined`，
 不改变上游请求。
 
+**同一次请求的多次尝试只判定一次。** `onAttempt` 每次上游尝试都会执行，重试或换渠道
+时如果重新计算，第一次尝试已经把基线推到当前长度，重试算出的增长是 0，会被判成
+`throttled`，于是真正成功的那次反而不写盘。判定结果存在 `ctx.state.decision` 里，
+后续尝试直接复用；渠道过滤仍每次单独做。
+
+**判定过程出错时按"不写"处理。** 钩子抛错的话宿主会把请求原样发出，Gufo 走默认值
+`true`，结果恰好往插件想抑制的方向走。所以整段判定被 `try` 包住，异常时注入 `false`。
+
 `chars` 变小时只把基线下移到当前长度，不写盘（`shrank`）。两种情况都这样处理：
 
 - **真压缩**：磁盘上那份覆盖的是压缩前那段，本来也复不上，交给 `below_floor` 和
@@ -72,7 +80,7 @@ chars - last < stepChars    -> 注入 cache_persist=false（写盘太勤，跳�
 anthropic 各写一套解析，字段还分散在 `input[]` item、`content[]` block 等不同位置，
 容易漏。`onRequest` 的统一结构只要一套。
 
-## 会话识别## 会话识别
+## 会话识别
 
 按优先级：
 
@@ -109,7 +117,7 @@ anthropic 各写一套解析，字段还分散在 `input[]` item、`content[]` b
 - `openai/responses`（`input` 字符串或数组）
 - `anthropic/messages`（`messages[]` + 顶层 `system`）
 
-## 两个容易踩的坑
+## 三个容易踩的坑
 
 **1. 必须返回新 body，不能原地改**
 
@@ -130,6 +138,11 @@ return { ...body, cache_persist: false };
 ctx.kv.set(key, chars);          // 抛 "value must be a string"
 ctx.kv.set(key, String(chars));  // 对
 ```
+
+**3. 钩子抛错等于放行写盘**
+
+钩子抛错时宿主不拦请求，而是把原 body 发出去，Gufo 按默认值写盘。所以任何可能抛的
+调用（`ctx.kv`、日志）都要自己兜住，失败一律按「不写」处理。
 
 ## 日志页
 
@@ -153,9 +166,19 @@ go run -C <axonhub>/cmd/pack-plugin . <path-to-this-repo>
 
 ## 与 Gufo 参数的关系
 
-这个插件只决定「该不该写」。Gufo 自己还有一个内存账本（`--cache-ram-bytes`），
-账本满了会拒绝新的捕获（日志里是 `capture_refused reason=byte_capacity`），
-此时插件判了 `write` 也可能写不进去。
+这个插件只决定「该不该写」。Gufo 自己还有几道闸：
+
+- **内存账本**（`--cache-ram-bytes`）满了会拒绝新的捕获，日志里是
+  `capture_refused reason=byte_capacity`；
+- **磁盘步长**：磁盘上的提示词检查点距上一份不足 2048 token 时会被跳过
+  （`persistence_refused reason=min_step`、`persistence_skipped reason=disk_step`）。
+  完成时的前沿检查点不受这条约束；
+- **写队列**：满了会跳过（`persistence_skipped reason=pending_full`）。
+
+任一情况都意味着插件判了 `write` 也可能没写进去。**插件无从得知**：AxonHub 目前没有
+响应钩子（`onResponse` / `onStreamChunk` 尚未开放），插件拿不到 Gufo 的响应回显和日志。
+所以 KV 里存的是「上次放行时的长度」，不是「磁盘确认写到的深度」——如果 Gufo 拒了，
+插件会安静地等到下一个 `stepChars` 才再放行。这是已知局限，不是 bug。
 
 按实测 24 KB/token，`--cache-ram-bytes` 至少要让 256K 上下文放得下（约 6.3 GB）。
 Gufo 启动时会自己检查并在不够时告警（`event=ram_budget_below_context`）。

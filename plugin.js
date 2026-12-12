@@ -62,10 +62,37 @@ export function onAttempt(ctx, body) {
   const cfg = resolveConfig(ctx);
   if (!channelMatched(ctx, cfg)) return;
 
+  // 同一次请求可能有多轮尝试（重试、换渠道），每个 attempt 都会调到这里。
+  // 结论只算一次，后续尝试直接复用：否则第一次尝试已经把基线推到当前长度，
+  // 重试算出的增长是 0，会被判成 throttled，真正成功的那次反而不写盘。
+  const decided = ctx.state && ctx.state.decision;
+  if (decided) return decided.persist ? undefined : withPersist(body, false);
+
+  try {
+    return decide(ctx, body, cfg);
+  } catch {
+    // 判定失败（例如 kv 抛错）时按"不写"处理。异常冒出去的话宿主会原样发出
+    // 请求，Gufo 走默认值，结果反而写盘，跟插件的目的相反。
+    return settle(ctx, body, false);
+  }
+}
+
+// 记下本次请求的结论并给出返回值：persist 为真时不改 body（走 Gufo 默认）。
+// 记不下也不影响本次返回，只是重试时会重新算一遍，结果相同。
+function settle(ctx, body, persist) {
+  try {
+    ctx.state.decision = { persist };
+  } catch {
+    // 忽略
+  }
+  return persist ? undefined : withPersist(body, false);
+}
+
+function decide(ctx, body, cfg) {
   // onRequest 没跑（请求钩子未匹配或统计失败）时不做决策，
   // 避免把 0 当成"对话很小"而误判成 below_floor。
   const chars = toNonNeg(ctx.state && ctx.state.chars, -1);
-  if (chars < 0) return;
+  if (chars < 0) return settle(ctx, body, true);
   const minChars = toNonNeg(cfg.minChars, 50) * 1000;
   const stepChars = toNonNeg(cfg.stepChars, 80) * 1000;
   const model = typeof body.model === "string" ? body.model : "";
@@ -85,22 +112,23 @@ export function onAttempt(ctx, body) {
     ctx.kv.set(key, String(chars));
     log(ctx, "skip", { ...fields, reason: "shrank" });
     remember(ctx, { ...fields, reason: "shrank" });
-    return withPersist(body, false);
+    return settle(ctx, body, false);
   }
 
   if (chars < minChars) {
     log(ctx, "skip", { ...fields, reason: "below_floor" });
     remember(ctx, { ...fields, reason: "below_floor" });
-    return withPersist(body, false);
+    return settle(ctx, body, false);
   }
   if (last > 0 && chars - last < stepChars) {
     log(ctx, "skip", { ...fields, reason: "throttled" });
     remember(ctx, { ...fields, reason: "throttled" });
-    return withPersist(body, false);
+    return settle(ctx, body, false);
   }
   ctx.kv.set(key, String(chars));
   log(ctx, "persist", { ...fields, reason: "write" });
   remember(ctx, { ...fields, reason: "write" });
+  return settle(ctx, body, true);
 }
 
 // ---------- 配置 ----------
