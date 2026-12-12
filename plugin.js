@@ -97,15 +97,31 @@ function decide(ctx, body, cfg) {
   const stepChars = toNonNeg(cfg.stepChars, 80) * 1000;
   const model = upstreamModel(ctx, body);
   const identity = sessionOf(ctx, body);
+  const source = identitySource(ctx, body);
+  const base = { chars, minChars, stepChars, source, identity, model };
+
+  // 体量不足时结论已经定了，不需要基线，这里就不读 kv——小对话请求可以
+  // 省掉一次读。代价是这条路径不再把基线降到当前长度：上下文缩短到门槛
+  // 以下时，基线留到下一次越过门槛的请求再处理，那一次会走下面的 shrank，
+  // 结果相同。差别只在压缩之后：基线不再降到压缩后的最低点，而是降到第一
+  // 次重新越过门槛时的长度，所以下一次写盘比原来晚一点；如果压缩后又一步
+  // 涨过旧基线，那次会判成 shrank 而不是 write，还要再等一个 stepChars。
+  // 压缩后立刻涨出旧基线本来就少见，而且推迟写盘与插件的取向一致。
+  if (chars < minChars) {
+    log(ctx, "skip", { ...base, lastChars: 0, growth: null, reason: "below_floor" });
+    remember(ctx, { ...base, lastChars: 0, growth: null, reason: "below_floor" });
+    return settle(ctx, body, false);
+  }
+
   const key = "cp:" + model + ":" + identity;
   const last = toNonNeg(ctx.kv.get(key), 0);
   const growth = last > 0 ? chars - last : null;
-  const fields = { chars, lastChars: last, minChars, stepChars, growth, source: identitySource(ctx, body), identity, model };
+  const fields = { ...base, lastChars: last, growth };
 
   // 上下文变短：可能是压缩，也可能是同一会话标识下交替发出的两段上下文。
   // 两种情况都只把基线下移到当前长度，不写盘：
   //   真压缩时，磁盘上那份覆盖的是压缩前那段，本来也复不上，交给下面的
-  //   below_floor / throttled 决定何时写新的；
+  //   throttled 决定何时写新的；
   //   交替发送时，如果在这里写，两个上下文每轮都会各写一次，白白翻倍。
   // 基线必须跟着下移，否则交替场景下被拉低的基线会让另一路每轮都越界。
   if (chars < last) {
@@ -115,11 +131,6 @@ function decide(ctx, body, cfg) {
     return settle(ctx, body, false);
   }
 
-  if (chars < minChars) {
-    log(ctx, "skip", { ...fields, reason: "below_floor" });
-    remember(ctx, { ...fields, reason: "below_floor" });
-    return settle(ctx, body, false);
-  }
   if (last > 0 && chars - last < stepChars) {
     log(ctx, "skip", { ...fields, reason: "throttled" });
     remember(ctx, { ...fields, reason: "throttled" });
@@ -340,9 +351,25 @@ function withPersist(body, value) {
 
 // ---------- 决策记录：供插件页面展示 ----------
 //
-// 写入配额很紧：宿主限制每个插件每分钟 60 次 kv 写、单次调用 10 次。
-// 所以每条决策只写一次 kv —— 记录键用时间戳构造，不再单独维护 seq 计数器。
-// 按 seq 自增的话，并发请求会读到同一个序号并互相覆盖。
+// 固定槽位环形日志：每条决策只写一次记录，不翻页数总量、也不删旧记录。
+// 键是 d.00–d.95，页面对 d. 前缀一次 list 就读完（不超过 100 行上限；
+// 升级遗留的时间戳键还在时多翻一页，页面按 SLOT_KEY 跳过它们）。
+//
+// 槽位顺序没有意义，页面按记录里的 at 字段倒序显示。用固定槽位只是为了把
+// 键的数量压住：宿主列表只能按 key 升序翻页，时间戳键永远只能从最老的读，
+// 那就必须靠删除控制总量，而删除要先数总量，等于每次请求多 4 次 list。
+//
+// 槽位由全局序号决定。序号存在 seq 键里，一次读、一次写：
+//   这是唯一为"记录顺序"付出的 IO。换成模块级计数器也成立（16 个 VM 各写
+//   各的，键的数量仍然有界），但同槽覆盖会退化成纯随机，突发时更容易挤掉
+//   刚写下的记录。并发读改写会让序号偶尔重复或回退，代价是覆盖掉另一条
+//   记录——日志丢一条无所谓，且不影响限流判断：基线在另一套键里。
+//   seq 丢了也无妨，从 0 重新走一遍槽位即可。
+
+const LOG_SLOTS = 96;
+const SEQ_KEY = "seq";
+// 空闲下来的槽位自己过期，免得页面显示几周前的记录。宿主上限 90 天。
+const LOG_TTL_SECONDS = 7 * 24 * 3600;
 
 function remember(ctx, fields) {
   try {
@@ -366,50 +393,17 @@ function remember(ctx, fields) {
       channelId: ctx.attempt && ctx.attempt.channel ? ctx.attempt.channel.id : null,
       channelName: ctx.attempt && ctx.attempt.channel ? ctx.attempt.channel.name : "",
     };
-    ctx.kv.set(recordKey(record.at), JSON.stringify(record));
+    const seq = toNonNeg(ctx.kv.get(SEQ_KEY), 0) + 1;
+    ctx.kv.set(SEQ_KEY, String(seq));
+    ctx.kv.set(slotKey(seq), JSON.stringify(record), { ttlSeconds: LOG_TTL_SECONDS });
   } catch (err) {
     warnOnce(ctx, "decision was not stored: " + errorText(err));
-    return;
   }
-  trim(ctx);
 }
 
-// 键必须是定宽、可按字典序比较的：服务端按 key 升序返回，最老的排最前，
-// 这样清理只要从前往后删就是删最老的。
-function recordKey(at) {
-  return "d." + at.replace(/[^0-9]/g, "");
-}
-
-// 保留的记录数。
-const TRIM_KEEP = 90;
-// 宿主 kv.list 单页上限 100。要"删到固定条数"必须先知道总量，所以翻页数。
-// 单次调用最多 10 次 kv 写（1 写记录 + 若干删除），删满配额就停，
-// 下一次 trim 接着削，不会因为单次配额而永远削不下去。
-const TRIM_PAGE_MAX = 100;
-const TRIM_MAX_PAGES = 4;
-const TRIM_MAX_DELETE = 9;
-
-// 削到 TRIM_KEEP 条：每次都按当前总量算要删多少，而不是每次删固定条数。
-// 服务的列表按 key 升序返回，key 是定宽时间戳，所以从头删就是删最老的。
-function trim(ctx) {
-  try {
-    const keys = [];
-    let after;
-    for (let i = 0; i < TRIM_MAX_PAGES; i++) {
-      const page = ctx.kv.list({ prefix: "d.", first: TRIM_PAGE_MAX, after });
-      const entries = page && page.entries ? page.entries : [];
-      for (const entry of entries) {
-        if (entry && entry.key) keys.push(entry.key);
-      }
-      // 不满页说明已到末尾，总量就是 keys.length。
-      if (entries.length < TRIM_PAGE_MAX) break;
-      after = entries[entries.length - 1].key;
-    }
-    const count = Math.min(keys.length - TRIM_KEEP, TRIM_MAX_DELETE);
-    for (let i = 0; i < count; i++) ctx.kv.delete(keys[i]);
-  } catch (err) {
-    warnOnce(ctx, "trim failed: " + errorText(err));
-  }
+// 定宽两位数字，d. 前缀下的键总数固定在 LOG_SLOTS 个。
+function slotKey(seq) {
+  return "d." + String(seq % LOG_SLOTS).padStart(2, "0");
 }
 
 function warnOnce(ctx, message) {

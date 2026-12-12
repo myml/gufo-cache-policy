@@ -9,6 +9,10 @@ const LIST_QUERY = `query GufoCachePolicy($after: String) {
   }
 }`;
 
+// 记录键是固定槽位 d.00–d.95，没有时间顺序。更早版本用的是时间戳键
+// （d.<17 位数字>），升级后仍留在 KV 里，这里直接跳过不显示。
+const SLOT_KEY = /^d\.\d{2}$/;
+
 const title = document.querySelector("#title");
 const summary = document.querySelector("#summary");
 const status = document.querySelector("#status");
@@ -72,14 +76,15 @@ async function refresh() {
     const page = result && result.data && result.data.pluginKVList;
     if (!page) break;
     for (const entry of page.entries || []) {
+      if (!SLOT_KEY.test(entry.key)) continue;
       const record = parseRecord(entry);
       if (record) collected.push(record);
     }
     after = page.nextCursor;
     if (!after) break;
   }
-  // 记录键是时间戳，按 at 倒序即最新在前；seq 只用于兼容旧记录。
-  collected.sort((a, b) => (b.at || "").localeCompare(a.at || "") || b.seq - a.seq);
+  // 槽位顺序跟时间无关，按记录里的 at 倒序即最新在前。
+  collected.sort((a, b) => (b.at || "").localeCompare(a.at || ""));
   records = collected;
   status.textContent = "";
   render();
@@ -138,7 +143,6 @@ function parseRecord(entry) {
   }
   if (!body || typeof body.reason !== "string") return null;
   return {
-    seq: numberOr(body.seq, 0),
     at: typeof body.at === "string" ? body.at : "",
     reason: body.reason,
     chars: numberOr(body.chars, 0),
