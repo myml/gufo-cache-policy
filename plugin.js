@@ -88,6 +88,17 @@ function settle(ctx, body, persist) {
   return persist ? undefined : withPersist(body, false);
 }
 
+// 基线的寿命。会话闲置超过这个时间就从头开始——代价是闲置会话回来时可能
+// 多写一次盘，换来 cp: 键不会永久累积。哈希兜底路径尤其需要：那种客户端
+// 每换一段开场白就是一条新会话标识，没有 TTL 的话键只增不减。
+// 宿主对 TTL 的上限是 90 天。
+const BASELINE_TTL_SECONDS = 30 * 24 * 3600;
+
+// 基线是覆盖写，所以 TTL 在每次写入时重新计时，等价于"最后一次活动 + 30 天"。
+function setBaseline(ctx, key, chars) {
+  ctx.kv.set(key, String(chars), { ttlSeconds: BASELINE_TTL_SECONDS });
+}
+
 function decide(ctx, body, cfg) {
   // onRequest 没跑（请求钩子未匹配或统计失败）时不做决策，
   // 避免把 0 当成"对话很小"而误判成 below_floor。
@@ -122,10 +133,12 @@ function decide(ctx, body, cfg) {
   // 两种情况都只把基线下移到当前长度，不写盘：
   //   真压缩时，磁盘上那份覆盖的是压缩前那段，本来也复不上，交给下面的
   //   throttled 决定何时写新的；
-  //   交替发送时，如果在这里写，两个上下文每轮都会各写一次，白白翻倍。
-  // 基线必须跟着下移，否则交替场景下被拉低的基线会让另一路每轮都越界。
+  //   交替发送时，不下移的话短的那一路永远停在基线下面，等于被永久压制。
+  // 已知取舍：下移之后，长的那一路在短请求插队后会立刻越过 stepChars，可能
+  // 被多放行几次写盘。只有会话标识撞桶才会走到这里（共享会话头，或共用首条
+  // system 消息走哈希兜底），实际很少，不值得为此再引入一份候选状态。
   if (chars < last) {
-    ctx.kv.set(key, String(chars));
+    setBaseline(ctx, key, chars);
     log(ctx, "skip", { ...fields, reason: "shrank" });
     remember(ctx, { ...fields, reason: "shrank" });
     return settle(ctx, body, false);
@@ -136,7 +149,7 @@ function decide(ctx, body, cfg) {
     remember(ctx, { ...fields, reason: "throttled" });
     return settle(ctx, body, false);
   }
-  ctx.kv.set(key, String(chars));
+  setBaseline(ctx, key, chars);
   log(ctx, "persist", { ...fields, reason: "write" });
   remember(ctx, { ...fields, reason: "write" });
   return settle(ctx, body, true);
@@ -359,15 +372,18 @@ function withPersist(body, value) {
 // 键的数量压住：宿主列表只能按 key 升序翻页，时间戳键永远只能从最老的读，
 // 那就必须靠删除控制总量，而删除要先数总量，等于每次请求多 4 次 list。
 //
-// 槽位由全局序号决定。序号存在 seq 键里，一次读、一次写：
-//   这是唯一为"记录顺序"付出的 IO。换成模块级计数器也成立（16 个 VM 各写
-//   各的，键的数量仍然有界），但同槽覆盖会退化成纯随机，突发时更容易挤掉
-//   刚写下的记录。并发读改写会让序号偶尔重复或回退，代价是覆盖掉另一条
-//   记录——日志丢一条无所谓，且不影响限流判断：基线在另一套键里。
-//   seq 丢了也无妨，从 0 重新走一遍槽位即可。
+// 槽位随机挑。不维护序号，判定路径上这条记录只剩一次写、零次读。
+//
+// 代价是覆盖不再轮转：96 个槽位纯随机命中，写入 96 次后页面大约还剩 61 条
+// 独立记录（96 × (1 − (95/96)^96)），而不是满 96 条。日志本来就是抽样，
+// 页面按 at 倒序显示，缺几条不影响判断；换来的是每次判定省掉一次 KV 读和
+// 一次序号写，也没有了跨 VM 读改写会互相覆盖的竞争。
+//
+// 固定键集还顺带把行数钉死在 96：不需要翻页数总量，也不需要删除。
+// 想要"精确的最近 N 条"，正确做法是上 AxonHub 的托管表（permissions:
+// ["tables"]），用宿主的自增 id 倒序读，而不是在 KV 上补序号。
 
 const LOG_SLOTS = 96;
-const SEQ_KEY = "seq";
 // 空闲下来的槽位自己过期，免得页面显示几周前的记录。宿主上限 90 天。
 const LOG_TTL_SECONDS = 7 * 24 * 3600;
 
@@ -393,17 +409,15 @@ function remember(ctx, fields) {
       channelId: ctx.attempt && ctx.attempt.channel ? ctx.attempt.channel.id : null,
       channelName: ctx.attempt && ctx.attempt.channel ? ctx.attempt.channel.name : "",
     };
-    const seq = toNonNeg(ctx.kv.get(SEQ_KEY), 0) + 1;
-    ctx.kv.set(SEQ_KEY, String(seq));
-    ctx.kv.set(slotKey(seq), JSON.stringify(record), { ttlSeconds: LOG_TTL_SECONDS });
+    ctx.kv.set(slotKey(), JSON.stringify(record), { ttlSeconds: LOG_TTL_SECONDS });
   } catch (err) {
     warnOnce(ctx, "decision was not stored: " + errorText(err));
   }
 }
 
 // 定宽两位数字，d. 前缀下的键总数固定在 LOG_SLOTS 个。
-function slotKey(seq) {
-  return "d." + String(seq % LOG_SLOTS).padStart(2, "0");
+function slotKey() {
+  return "d." + String(Math.floor(Math.random() * LOG_SLOTS)).padStart(2, "0");
 }
 
 function warnOnce(ctx, message) {
